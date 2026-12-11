@@ -1,0 +1,52 @@
+[
+    {
+        "Fecha y Hora": "11/12 04:55 PM",
+        "Activo": "TESLA INC",
+        "Tipo": "\ud83d\udd34 Venta",
+        "Apertura (USD)": "$352.1320",
+        "Cierre (USD)": "$349.0180",
+        "Resultado (COP)": "$+339 COP",
+        "Ganancia_COP": 339.26,
+        "Estado": "\u2705 Ganada (TP)"
+    },
+    {
+        "Fecha y Hora": "11/12 12:15 PM",
+        "Activo": "EUR/CAD",
+        "Tipo": "\ud83d\udfe2 Compra",
+        "Apertura (USD)": "$1.5556",
+        "Cierre (USD)": "$1.5497",
+        "Resultado (COP)": "$-381 COP",
+        "Ganancia_COP": -381.06,
+        "Estado": "\u274c Perdida (SL)"
+    },
+    {
+        "Fecha y Hora": "11/12 12:14 PM",
+        "Activo": "3M COMPANY",
+        "Tipo": "\ud83d\udd34 Venta",
+        "Apertura (USD)": "$186.4000",
+        "Cierre (USD)": "$188.4200",
+        "Resultado (COP)": "$-446 COP",
+        "Ganancia_COP": -446.17,
+        "Estado": "\u274c Perdida (SL)"
+    },
+    {
+        "Fecha y Hora": "11/12 12:03 PM",
+        "Activo": "LITECOIN",
+        "Tipo": "\ud83d\udfe2 Compra",
+        "Apertura (USD)": "$36.4600",
+        "Cierre (USD)": "$38.9000",
+        "Resultado (COP)": "$+663 COP",
+        "Ganancia_COP": 663.26,
+        "Estado": "\u2705 Ganada (TP)"
+    },
+    {
+        "Fecha y Hora": "11/12 11:33 AM",
+        "Activo": "META",
+        "Tipo": "\ud83d\udfe2 Compra",
+        "Apertura (USD)": "$665.9080",
+        "Cierre (USD)": "$679.2520",
+        "Resultado (COP)": "$+795 COP",
+        "Ganancia_COP": 795.49,
+        "Estado": "\u2705 Ganada (TP)"
+    }
+]
