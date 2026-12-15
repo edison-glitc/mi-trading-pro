@@ -154,26 +154,90 @@ def obtener_trm(usar_auto, trm_respaldo):
     except Exception:
         return trm_respaldo
 
-@st.cache_data(ttl=120)
-def obtener_datos_activo(ticker, intervalo="1h"):
-    periodo_map = {"1m": "1d", "5m": "5d", "15m": "5d", "1h": "1mo", "4h": "3mo", "1d": "1y", "1wk": "2y"}
+@st.cache_data(ttl=120, show_spinner=False)
+def obtener_datos_activo(ticker, intervalo="1h", ema_c=20, ema_l=50, ema_b=200, rsi_p=14):
+    periodo_map = {"1m": "1d", "5m": "5d", "15m": "5d", "1h": "3mo", "4h": "1y", "1d": "2y", "1wk": "5y"}
     try:
-        df = yf.Ticker(ticker).history(period=periodo_map.get(intervalo, "1mo"), interval=intervalo)
-        if df.empty:
-            return None
-        df["EMA_Corta"] = df["Close"].ewm(span=cfg["ema_corta"], adjust=False).mean()
-        df["EMA_Larga"] = df["Close"].ewm(span=cfg["ema_larga"], adjust=False).mean()
-        df["EMA_Base"] = df["Close"].ewm(span=cfg["ema_base"], adjust=False).mean()
+        if intervalo == "4h":
+            df = yf.Ticker(ticker).history(period=periodo_map.get(intervalo, "1y"), interval="1h")
+            if df.empty:
+                return None
+            df = df.resample("4h").agg({
+                "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
+            }).dropna()
+        else:
+            df = yf.Ticker(ticker).history(period=periodo_map.get(intervalo, "1mo"), interval=intervalo)
+            if df.empty:
+                return None
+
+        df["EMA_Corta"] = df["Close"].ewm(span=ema_c, adjust=False).mean()
+        df["EMA_Larga"] = df["Close"].ewm(span=ema_l, adjust=False).mean()
+        df["EMA_Base"] = df["Close"].ewm(span=ema_b, adjust=False).mean()
         delta = df["Close"].diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=cfg["rsi_periodo"]).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=cfg["rsi_periodo"]).mean()
-        df["RSI"] = 100 - (100 / (1 + (gain / loss)))
+        gain = (delta.where(delta > 0, 0)).rolling(window=rsi_p).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(window=rsi_p).mean()
+        df["RSI"] = 100 - (100 / (1 + (gain / loss.replace(0, float("nan")))))
         mediana = (df["High"] + df["Low"]) / 2
         df["AO"] = mediana.rolling(5).mean() - mediana.rolling(34).mean()
+        df["Vol_Media"] = df["Volume"].rolling(20).mean()
         df["Fecha_Str"] = df.index.strftime("%d %b %H:%M" if intervalo in ["1m", "5m", "15m", "1h", "4h"] else "%d %b %Y")
         return df
     except Exception:
         return None
+
+def ejecutar_backtest_real(ticker, intervalo, periodo, tp_pct, sl_pct, comision_pct):
+    df = yf.Ticker(ticker).history(period=periodo, interval="1h" if intervalo == "4h" else intervalo)
+    if df is None or df.empty:
+        return {"ops": 0, "win_rate": 0.0, "ganancia": 0.0, "drawdown": 0.0, "curva": [100.0]}
+    if intervalo == "4h":
+        df = df.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
+
+    df["EMA_Corta"] = df["Close"].ewm(span=cfg["ema_corta"], adjust=False).mean()
+    df["EMA_Larga"] = df["Close"].ewm(span=cfg["ema_larga"], adjust=False).mean()
+    df["EMA_Base"] = df["Close"].ewm(span=cfg["ema_base"], adjust=False).mean()
+    delta = df["Close"].diff()
+    gain = (delta.where(delta > 0, 0)).rolling(window=cfg["rsi_periodo"]).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=cfg["rsi_periodo"]).mean()
+    df["RSI"] = 100 - (100 / (1 + (gain / loss.replace(0, float("nan")))))
+    mediana = (df["High"] + df["Low"]) / 2
+    df["AO"] = mediana.rolling(5).mean() - mediana.rolling(34).mean()
+    df["Vol_Media"] = df["Volume"].rolling(20).mean()
+
+    ops, cap, curva, pos, tipo, entrada = [], 100.0, [100.0], False, None, 0.0
+    for i in range(50, len(df)):
+        f = df.iloc[i]
+        c, h, l = float(f["Close"]), float(f["High"]), float(f["Low"])
+        if pos:
+            if tipo == "COMPRA":
+                if l <= entrada * (1 - sl_pct / 100):
+                    r = -sl_pct - comision_pct
+                    cap *= (1 + r / 100); ops.append(r); curva.append(cap); pos = False
+                elif h >= entrada * (1 + tp_pct / 100):
+                    r = tp_pct - comision_pct
+                    cap *= (1 + r / 100); ops.append(r); curva.append(cap); pos = False
+            else:
+                if h >= entrada * (1 + sl_pct / 100):
+                    r = -sl_pct - comision_pct
+                    cap *= (1 + r / 100); ops.append(r); curva.append(cap); pos = False
+                elif l <= entrada * (1 - tp_pct / 100):
+                    r = tp_pct - comision_pct
+                    cap *= (1 + r / 100); ops.append(r); curva.append(cap); pos = False
+        else:
+            ec, el, eb = float(f["EMA_Corta"]), float(f["EMA_Larga"]), float(f["EMA_Base"])
+            rsi, ao = float(f["RSI"]), float(f["AO"])
+            vol_ok = float(f["Volume"]) >= float(f["Vol_Media"]) * cfg.get("filtro_volumen", 1.2)
+            if c > ec and ec > el and c > eb and rsi < cfg["rsi_sobrecompra"] and ao > 0 and vol_ok:
+                pos, tipo, entrada = True, "COMPRA", c
+            elif c < ec and ec < el and c < eb and rsi > cfg["rsi_sobreventa"] and ao < 0 and vol_ok:
+                pos, tipo, entrada = True, "VENTA", c
+
+    if not ops:
+        return {"ops": 0, "win_rate": 0.0, "ganancia": 0.0, "drawdown": 0.0, "curva": [100.0]}
+    ganadas = sum(1 for r in ops if r > 0)
+    s_curva = pd.Series(curva)
+    dd = float((((s_curva - s_curva.cummax()) / s_curva.cummax()) * 100).min())
+    return {"ops": len(ops), "win_rate": (ganadas / len(ops)) * 100, "ganancia": cap - 100.0, "drawdown": dd, "curva": curva}
+
 
 def analizar_senal(df, trm):
     if df is None or len(df) < 35:
@@ -566,9 +630,21 @@ elif st.session_state.pagina == "Señales":
 
     lista_senales = []
     compras, ventas, neutros, suma_conf = 0, 0, 0, 0
+
+    f_col1, f_col2, f_col3, f_col4, f_col5 = st.columns([2.4, 1.0, 1.35, 1.35, 1.1])
+    with f_col3:
+        solo_rsi_opt = st.checkbox("Solo RSI Óptimo (35-65)", value=True, key="chk_rsi_opt")
+    with f_col4:
+        solo_acciones = st.checkbox("Solo Acciones (Sin Cripto)", value=True, key="chk_solo_acc")
+
     for t in cfg["activos"]:
+        if solo_acciones and ("-USD" in t or "BTC" in t or "ETH" in t or "SOL" in t):
+            continue
         inf = analizar_senal(obtener_datos_activo(t, cfg["temporalidad"]), trm)
         if inf:
+            rsi_v = float(inf.get("rsi", 50))
+            if solo_rsi_opt and not (35 <= rsi_v <= 65):
+                continue
             lista_senales.append((t, inf))
             suma_conf += inf["confianza"]
             if inf["direccion"] == "COMPRA":
@@ -578,7 +654,6 @@ elif st.session_state.pagina == "Señales":
             else:
                 neutros += 1
 
-    f_col1, f_col2, f_col3 = st.columns([3.4, 1.3, 1.1])
     with f_col1:
         filtro_sig = st.radio("Filtro Señales", [f"Todas ({len(lista_senales)})", f"🟢 Compra ({compras})", f"🔴 Venta ({ventas})", f"⚪ Neutral ({neutros})"], horizontal=True, label_visibility="collapsed")
     with f_col2:
@@ -589,13 +664,17 @@ elif st.session_state.pagina == "Señales":
             cfg["temporalidad"] = ntf_s
             guardar_config(cfg)
             st.rerun()
-    with f_col3:
-        if st.button("🔄 Autofresh: 1m", width="stretch"):
+    with f_col5:
+        if st.button("🔄 Actualización: 1m", width="stretch"):
             st.cache_data.clear()
             st.rerun()
 
     col_izq_s, col_der_s = st.columns([2.35, 1.05])
     with col_izq_s:
+        hora_act = datetime.now()
+        hora_ent = hora_act.strftime("%I:00 %p")
+        hora_vig = (hora_act.replace(minute=0) + pd.Timedelta(hours=1)).strftime("%I:00 %p")
+
         for t, inf in lista_senales:
             if "Compra" in filtro_sig and inf["direccion"] != "COMPRA":
                 continue
@@ -611,31 +690,64 @@ elif st.session_state.pagina == "Señales":
             ico_e = iconos_emp.get(t, "📈")
             ema_estado = "Alcista" if inf["precio_usd"] > inf["ema_c"] else "Cruce Bajista"
 
+            rsi_val = float(inf.get("rsi", 50))
+            en_sobreventa = rsi_val < 35
+            en_sobrecompra = rsi_val > 65
+            no_operar = en_sobreventa or en_sobrecompra
+
+            if en_sobreventa:
+                rsi_lbl = f"<span style='color:#ef4444; font-weight:700;'>{rsi_val:.1f} [Sobreventa]</span>"
+                tag_estado = "<span style='background:rgba(239,68,68,0.15); border:1px solid #ef4444; color:#ef4444; padding:2px 8px; border-radius:10px; font-size:0.68rem;'>⚠️ No Operar: Sobreventa</span>"
+                tag_entrada = "<span style='background:rgba(245,158,11,0.12); border:1px solid #d97706; color:#fbbf24; padding:2px 8px; border-radius:10px; font-size:0.68rem;'>🕒 Entrada: No Recomendada (Esperar)</span>"
+                vig_txt = "<span style='color:#94a3b8;'>● Vigencia: Inactiva por Sobreventa</span>"
+            elif en_sobrecompra:
+                rsi_lbl = f"<span style='color:#ef4444; font-weight:700;'>{rsi_val:.1f} [Sobrecompra]</span>"
+                tag_estado = "<span style='background:rgba(239,68,68,0.15); border:1px solid #ef4444; color:#ef4444; padding:2px 8px; border-radius:10px; font-size:0.68rem;'>⚠️ No Operar: Sobrecompra</span>"
+                tag_entrada = "<span style='background:rgba(245,158,11,0.12); border:1px solid #d97706; color:#fbbf24; padding:2px 8px; border-radius:10px; font-size:0.68rem;'>🕒 Entrada: No Recomendada (Esperar)</span>"
+                vig_txt = "<span style='color:#94a3b8;'>● Vigencia: Inactiva por Sobrecompra</span>"
+            else:
+                rsi_lbl = f"<span style='color:#10b981; font-weight:700;'>{rsi_val:.1f} [Óptimo]</span>"
+                tag_estado = f"<span style='background:rgba(16,185,129,0.15); border:1px solid #10b981; color:#10b981; padding:2px 8px; border-radius:10px; font-size:0.68rem;'>✓ Vela {cfg['temporalidad'].upper()} Confirmada</span>"
+                tag_entrada = f"<span style='background:rgba(245,158,11,0.12); border:1px solid #d97706; color:#fbbf24; padding:2px 8px; border-radius:10px; font-size:0.68rem;'>🕒 Entrada: {hora_ent}</span>"
+                vig_txt = f"<span style='color:#94a3b8;'>● Vigencia: Hasta {hora_vig} (Vela {cfg['temporalidad'].upper()})</span>"
+
+            tag_cfd = "<span style='background:rgba(56,189,248,0.12); border:1px solid #0284c7; color:#38bdf8; padding:2px 8px; border-radius:10px; font-size:0.68rem;'>🛡️ Apta Exnova CFD</span>"
+            exnova_tp = int(cfg["tp_pct"] * 20)
+            exnova_sl = int(cfg["sl_pct"] * 20)
+
             sc1, sc2, sc3 = st.columns([2.3, 1.7, 1.05])
             with sc1:
                 st.markdown(f"""
                 <div class="card" style="border: 1px solid {borde_c}; padding:10px 14px; margin-bottom:6px;">
-                    <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
-                        <span style="font-size:1.25rem;">{ico_e}</span>
-                        <div>
-                            <div style="font-size:1rem; font-weight:800; color:#ffffff; line-height:1.1;">{t}</div>
-                            <div style="font-size:0.72rem; color:#94a3b8;">{nombre_emp}</div>
+                    <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:4px;">
+                        <div style="display:flex; align-items:center; gap:8px;">
+                            <span style="font-size:1.25rem;">{ico_e}</span>
+                            <div>
+                                <div style="font-size:1rem; font-weight:800; color:#ffffff; line-height:1.1;">{t}</div>
+                                <div style="font-size:0.72rem; color:#94a3b8;">{nombre_emp}</div>
+                            </div>
+                        </div>
+                        <div style="display:flex; flex-direction:column; gap:4px; align-items:flex-end;">
+                            <div style="display:flex; gap:4px; flex-wrap:wrap; justify-content:flex-end;">{tag_cfd}{tag_estado}</div>
+                            <div>{tag_entrada}</div>
                         </div>
                     </div>
                     <div style="margin:4px 0;">
                         <span style="font-size:1.15rem; font-weight:800; color:#ffffff;">{fmt_moneda(inf['precio_usd'], trm)}</span>
                         <span class="{c_chg}" style="font-size:0.78rem; font-weight:700; margin-left:6px;">{inf['cambio_pct']:+.2f}%</span>
                     </div>
-                    <div style="font-size:0.73rem; color:#94a3b8;">Confianza: <b style="color:#ffffff;">{inf['confianza']}%</b> | RSI ({cfg['rsi_periodo']}): <b style="color:#ffffff;">{inf['rsi']:.1f}</b> | EMA: <b style="color:#ffffff;">{ema_estado}</b></div>
+                    <div style="font-size:0.73rem; color:#94a3b8;">Confianza: <b style="color:#ffffff;">{inf['confianza']}%</b> | RSI ({cfg['rsi_periodo']}): {rsi_lbl} | EMA: {ema_estado}</div>
                 </div>
                 """, unsafe_allow_html=True)
             with sc2:
                 st.markdown(f"""
                 <div class="card" style="text-align:right; padding:10px 14px; margin-bottom:6px;">
                     <span class="{b_cls}">● {inf['tipo'].replace('SEÑAL DE ', '')}</span>
-                    <div style="font-size:0.76rem; margin-top:10px; line-height:1.65; color:#ffffff;">
+                    <div style="font-size:0.74rem; margin-top:6px; line-height:1.5; color:#ffffff;">
                         TP: <b class="green">{fmt_moneda(inf['tp_usd'], trm)} (+{cfg['tp_pct']}%)</b><br>
-                        SL: <b class="red">{fmt_moneda(inf['sl_usd'], trm)} (-{cfg['sl_pct']}%)</b>
+                        SL: <b class="red">{fmt_moneda(inf['sl_usd'], trm)} (-{cfg['sl_pct']}%)</b><br>
+                        <span style="color:#fbbf24; font-size:0.70rem;">Exnova (×20): TP +{exnova_tp}% | SL -{exnova_sl}%</span><br>
+                        <span style="font-size:0.68rem;">{vig_txt}</span>
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
@@ -644,9 +756,10 @@ elif st.session_state.pagina == "Señales":
                     st.session_state.activo_actual = t
                     st.session_state.pagina = "Análisis"
                     st.rerun()
-                if st.button("📲 Enviar a Móvil", key=f"em_{t}", type="primary", width="stretch"):
+                if st.button("📲 Enviar a Móvil", key=f"em_{t}", type="primary", disabled=no_operar, width="stretch"):
                     ok, m = enviar_ntfy(t, inf, trm)
                     st.toast(m)
+
 
     with col_der_s:
         prom_conf = round(suma_conf / len(lista_senales), 1) if lista_senales else 0.0
@@ -780,11 +893,60 @@ elif st.session_state.pagina == "Reportes":
 
     k1, k2, k3 = st.columns(3)
     with k1:
-        st.markdown(f"<div class='card' style='padding:12px 15px;'><div style='font-size:0.76rem; color:#94a3b8;'>Inversión Inicial</div><div style='font-size:1.35rem; font-weight:800; color:#ffffff; margin:2px 0;'>${saldo_ini:,.0f} COP</div><div style='font-size:0.72rem; color:#94a3b8;'>Capital inicial de arranque</div></div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='card' style='padding:12px 15px;'><div style='font-size:0.76rem; color:#94a3b8;'>Inversión Inicial (COP)</div><div style='font-size:1.35rem; font-weight:800; color:#ffffff; margin:2px 0;'>${saldo_ini:,.0f} COP</div><div style='font-size:0.72rem; color:#94a3b8;'>Capital inicial de arranque</div></div>", unsafe_allow_html=True)
     with k2:
-        st.markdown(f"<div class='card' style='padding:12px 15px;'><div style='font-size:0.76rem; color:#94a3b8;'>Saldo de Cuenta Real</div><div style='font-size:1.35rem; font-weight:800; color:#ffffff; margin:2px 0;'>${saldo_actual:,.0f} COP</div><div style='font-size:0.72rem; color:#94a3b8;'>Saldo actual actualizado</div></div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='card' style='padding:12px 15px;'><div style='font-size:0.76rem; color:#94a3b8;'>Saldo de Cuenta Real (COP)</div><div style='font-size:1.35rem; font-weight:800; color:#ffffff; margin:2px 0;'>${saldo_actual:,.0f} COP</div><div style='font-size:0.72rem; color:#94a3b8;'>Saldo actual actualizado</div></div>", unsafe_allow_html=True)
     with k3:
         st.markdown(f"<div class='card' style='padding:12px 15px;'><div style='font-size:0.76rem; color:#94a3b8;'>G/P Total (Ganancia/Pérdida)</div><div style='font-size:1.35rem; font-weight:800; color:{c_gp}; margin:2px 0;'>${total_cop:+,.0f} COP ({rent_pct:+.2f}%)</div><div style='font-size:0.72rem; color:#94a3b8;'>Rentabilidad total acumulada</div></div>", unsafe_allow_html=True)
+
+    # --- BLOQUE DE BACKTEST DE LA ESTRATEGIA ---
+    st.markdown("<div class='card' style='padding:14px 16px;'><div class='section-header'>🧪 Backtest de la Estrategia <span style='font-size:0.75rem; color:#94a3b8; font-weight:400;'>(Simulación Histórica Real - yfinance)</span></div>", unsafe_allow_html=True)
+    bc1, bc2, bc3, bc4, bc5, bc6 = st.columns([1.1, 0.9, 1.1, 1.3, 1.0, 1.2])
+    with bc1:
+        bt_act = st.selectbox("Activo", cfg["activos"], key="bt_rep_act")
+    with bc2:
+        bt_tf = st.selectbox("Temporalidad", ["1h", "4h", "1d"], key="bt_rep_tf")
+    with bc3:
+        bt_per = st.selectbox("Periodo", ["6mo", "1y", "2y"], index=2, key="bt_rep_per")
+    with bc4:
+        bt_tpsl = st.selectbox("TP / SL", ["+2.0% / -1.0%", "+3.0% / -1.5%", "+1.5% / -1.0%"], key="bt_rep_tpsl")
+    with bc5:
+        bt_com = st.number_input("Comisión %", min_value=0.0, max_value=2.0, value=0.1, step=0.05, key="bt_rep_com")
+    with bc6:
+        st.markdown("<div style='padding-top:26px;'></div>", unsafe_allow_html=True)
+        run_bt = st.button("▶ Ejecutar Backtest", type="primary", width="stretch", key="btn_run_bt")
+
+    tp_v = float(bt_tpsl.split("/")[0].replace("+", "").replace("%", "").strip())
+    sl_v = float(bt_tpsl.split("/")[1].replace("-", "").replace("%", "").strip())
+    if run_bt or "bt_res_data" not in st.session_state:
+        st.session_state.bt_res_data = ejecutar_backtest_real(bt_act, bt_tf, bt_per, tp_v, sl_v, bt_com)
+
+    r_bt = st.session_state.bt_res_data
+    bm1, bm2, bm3, bm4 = st.columns(4)
+    with bm1:
+        st.markdown(f"<div style='background:#0b0f17; border:1px solid #1e293b; border-radius:8px; padding:10px 12px;'><div style='font-size:0.72rem; color:#94a3b8;'>Operaciones</div><div style='font-size:1.25rem; font-weight:800; color:#ffffff;'>{r_bt['ops']}</div></div>", unsafe_allow_html=True)
+    with bm2:
+        st.markdown(f"<div style='background:#0b0f17; border:1px solid #1e293b; border-radius:8px; padding:10px 12px;'><div style='font-size:0.72rem; color:#94a3b8;'>Win Rate</div><div style='font-size:1.25rem; font-weight:800; color:#38bdf8;'>{r_bt['win_rate']:.1f}%</div></div>", unsafe_allow_html=True)
+    with bm3:
+        c_net = "#10b981" if r_bt["ganancia"] >= 0 else "#ef4444"
+        st.markdown(f"<div style='background:#0b0f17; border:1px solid #1e293b; border-radius:8px; padding:10px 12px;'><div style='font-size:0.72rem; color:#94a3b8;'>Ganancia Neta</div><div style='font-size:1.25rem; font-weight:800; color:{c_net};'>{r_bt['ganancia']:+.1f}%</div></div>", unsafe_allow_html=True)
+    with bm4:
+        st.markdown(f"<div style='background:#0b0f17; border:1px solid #1e293b; border-radius:8px; padding:10px 12px;'><div style='font-size:0.72rem; color:#94a3b8;'>Drawdown Máx.</div><div style='font-size:1.25rem; font-weight:800; color:#ef4444;'>{r_bt['drawdown']:.1f}%</div></div>", unsafe_allow_html=True)
+
+    bg1, bg2 = st.columns([1.45, 1])
+    with bg1:
+        st.markdown("<div style='font-size:0.75rem; color:#94a3b8; margin-top:8px;'>Curva de Capital Simulada (Base 100)</div>", unsafe_allow_html=True)
+        fig_bt = go.Figure(go.Scatter(y=r_bt["curva"], mode="lines", line=dict(color="#10b981", width=2), fill="tozeroy", fillcolor="rgba(16,185,129,0.12)"))
+        fig_bt.update_layout(template="plotly_dark", paper_bgcolor="#131a26", plot_bgcolor="#0b0f17", height=165, margin=dict(l=5, r=5, t=5, b=5), showlegend=False)
+        st.plotly_chart(fig_bt, width="stretch")
+    with bg2:
+        wr_actual = (len([op for op in historial_ops if op.get("Ganancia_COP", 0) > 0]) / len(historial_ops) * 100) if historial_ops else 0.0
+        st.markdown("<div style='font-size:0.75rem; color:#94a3b8; margin-top:8px; margin-bottom:6px;'>Comparativa: Backtest vs. Tu Real</div>", unsafe_allow_html=True)
+        st.markdown(f"<div style='font-size:0.78rem; color:#ffffff;'>Backtest ({r_bt['ops']} ops): <b style='color:#38bdf8;'>{r_bt['win_rate']:.1f}%</b></div>", unsafe_allow_html=True)
+        st.progress(min(max(r_bt["win_rate"] / 100.0, 0.0), 1.0))
+        st.markdown(f"<div style='font-size:0.78rem; color:#ffffff; margin-top:6px;'>Tu Real Exnova ({len(historial_ops)} ops): <b style='color:#10b981;'>{wr_actual:.1f}%</b></div>", unsafe_allow_html=True)
+        st.progress(min(max(wr_actual / 100.0, 0.0), 1.0))
+    st.markdown("</div>", unsafe_allow_html=True)
 
     st.markdown("<div class='card' style='padding:10px 14px;'>", unsafe_allow_html=True)
     si1, si2, si3 = st.columns([1.6, 1.4, 1])
